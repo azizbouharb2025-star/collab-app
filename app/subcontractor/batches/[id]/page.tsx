@@ -16,6 +16,8 @@ import {
   Truck,
   User,
   CalendarCheck,
+  CheckSquare,
+  Square,
 } from 'lucide-react'
 import { createClient } from '@/lib/supabase/client'
 import {
@@ -102,10 +104,9 @@ export default function SubcontractorBatchDetailPage() {
   const [allocations, setAllocations] = React.useState<Record<string, number>>({})
   const [comment, setComment] = React.useState('')
 
-  // Formulaire de livraison
-  const [showDeliveryForm, setShowDeliveryForm] = React.useState(false)
-  const [deliveryQty, setDeliveryQty] = React.useState(1)
-  const [deliveryModelId, setDeliveryModelId] = React.useState<string>('')
+  // Formulaire de livraison par cases à cocher des pièces déjà réparées
+  const [selectedDeliveryModels, setSelectedDeliveryModels] = React.useState<Set<string>>(new Set())
+  const [deliveryQuantities, setDeliveryQuantities] = React.useState<Record<string, number>>({})
   const [deliveryNote, setDeliveryNote] = React.useState('')
   const [submittingDelivery, setSubmittingDelivery] = React.useState(false)
 
@@ -150,10 +151,8 @@ export default function SubcontractorBatchDetailPage() {
       // Déterminer le modèle sélectionné par défaut pour la saisie
       if (bModels.length > 0) {
         setSelectedModelId((prev) => (prev && bModels.some((bm) => bm.model_id === prev) ? prev : bModels[0].model_id))
-        setDeliveryModelId((prev) => (prev && bModels.some((bm) => bm.model_id === prev) ? prev : bModels[0].model_id))
       } else if (batchData.model_id) {
         setSelectedModelId(batchData.model_id)
-        setDeliveryModelId(batchData.model_id)
       }
 
       // 4. Charger le profil du sous-traitant
@@ -324,6 +323,102 @@ export default function SubcontractorBatchDetailPage() {
   // Pièces restantes non affectées (par rapport au modèle sélectionné)
   const remainingUnallocated = remainingForSelectedModel - totalAllocated
 
+  // Liste des pièces déjà réparées et prêtes à être livrées (par modèle)
+  const deliverableItems = React.useMemo(() => {
+    const items: Array<{
+      key: string
+      modelId: string | null
+      modelName: string
+      repairedQty: number
+      deliveredQty: number
+      readyQty: number
+    }> = []
+
+    if (batchModels.length > 0) {
+      batchModels.forEach((bm) => {
+        const repairedQty = activeUpdates
+          .filter((u) => u.model_id === bm.model_id || (!u.model_id && batchModels.length === 1))
+          .reduce((s, u) => s + (u.quantity || 0), 0)
+        const deliveredQty = deliveries
+          .filter((d) => d.model_id === bm.model_id || (!d.model_id && batchModels.length === 1))
+          .reduce((s, d) => s + (d.quantity || 0), 0)
+        const readyQty = Math.max(0, repairedQty - deliveredQty)
+        if (readyQty > 0) {
+          items.push({
+            key: bm.model_id,
+            modelId: bm.model_id,
+            modelName: bm.model?.name || 'Modèle',
+            repairedQty,
+            deliveredQty,
+            readyQty,
+          })
+        }
+      })
+    } else if (batch) {
+      const repairedQty = treatedQuantity
+      const deliveredQty = deliveries.reduce((s, d) => s + (d.quantity || 0), 0)
+      const readyQty = Math.max(0, repairedQty - deliveredQty)
+      if (readyQty > 0) {
+        items.push({
+          key: batch.model_id || 'default',
+          modelId: batch.model_id || null,
+          modelName: batch.model?.name || 'Pièces du lot',
+          repairedQty,
+          deliveredQty,
+          readyQty,
+        })
+      }
+    }
+
+    return items
+  }, [batchModels, activeUpdates, deliveries, batch, treatedQuantity])
+
+  // Synchroniser les quantités à livrer par défaut avec le reste réparé non livré
+  React.useEffect(() => {
+    setDeliveryQuantities((prev) => {
+      const next: Record<string, number> = {}
+      deliverableItems.forEach((item) => {
+        const existing = prev[item.key]
+        next[item.key] =
+          existing && existing > 0 && existing <= item.readyQty ? existing : item.readyQty
+      })
+      return next
+    })
+    setSelectedDeliveryModels((prev) => {
+      const validKeys = new Set(deliverableItems.map((i) => i.key))
+      const filtered = new Set(Array.from(prev).filter((k) => validKeys.has(k)))
+      return filtered
+    })
+  }, [deliverableItems])
+
+  const toggleDeliveryItem = (key: string) => {
+    setSelectedDeliveryModels((prev) => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
+
+  const toggleSelectAllDeliverable = () => {
+    if (selectedDeliveryModels.size === deliverableItems.length) {
+      setSelectedDeliveryModels(new Set())
+    } else {
+      setSelectedDeliveryModels(new Set(deliverableItems.map((i) => i.key)))
+      const fullQtys: Record<string, number> = {}
+      deliverableItems.forEach((i) => {
+        fullQtys[i.key] = i.readyQty
+      })
+      setDeliveryQuantities(fullQtys)
+    }
+  }
+
+  const totalSelectedDeliveryPieces = React.useMemo(() => {
+    return deliverableItems
+      .filter((i) => selectedDeliveryModels.has(i.key))
+      .reduce((s, i) => s + (deliveryQuantities[i.key] || 0), 0)
+  }, [deliverableItems, selectedDeliveryModels, deliveryQuantities])
+
   // Ouvrir le lot quand statut = 'sent'
   const handleOpenBatch = async () => {
     if (!batch) return
@@ -442,12 +537,20 @@ export default function SubcontractorBatchDetailPage() {
     }
   }
 
-  // Déclarer une livraison
+  // Déclarer une livraison groupée des pièces cochées
   const handleSubmitDelivery = async () => {
     if (!batch) return
 
-    if (deliveryQty <= 0) {
-      toast({ variant: 'destructive', title: 'Quantité invalide', description: 'La quantité livrée doit être supérieure à 0.' })
+    const chosenItems = deliverableItems.filter(
+      (i) => selectedDeliveryModels.has(i.key) && (deliveryQuantities[i.key] || 0) > 0
+    )
+
+    if (chosenItems.length === 0) {
+      toast({
+        variant: 'destructive',
+        title: 'Aucune pièce cochée',
+        description: 'Veuillez cocher au moins un modèle réparé à livrer.',
+      })
       return
     }
 
@@ -455,26 +558,30 @@ export default function SubcontractorBatchDetailPage() {
     try {
       const { data: authData } = await supabase.auth.getUser()
       const userId = authData.user?.id || batch.subcontractor_id
+      const nowIso = new Date().toISOString()
 
-      const { error: delivErr } = await supabase.from('batch_deliveries').insert({
+      const rowsToInsert = chosenItems.map((item) => ({
         batch_id: batch.id,
         delivered_by: userId,
-        quantity: deliveryQty,
-        model_id: deliveryModelId || null,
+        quantity: Math.min(item.readyQty, Math.max(1, deliveryQuantities[item.key] || item.readyQty)),
+        model_id: item.modelId,
         note: deliveryNote.trim() || null,
-        delivered_at: new Date().toISOString(),
-      })
+        delivered_at: nowIso,
+      }))
+
+      const { error: delivErr } = await supabase.from('batch_deliveries').insert(rowsToInsert)
 
       if (delivErr) throw delivErr
 
+      const totalDeliveredNow = rowsToInsert.reduce((s, r) => s + r.quantity, 0)
+
       toast({
         title: 'Livraison déclarée !',
-        description: `${deliveryQty} pièce(s) marquée(s) comme livrée(s). L'administrateur a été notifié.`,
+        description: `${totalDeliveredNow} pièce(s) (${rowsToInsert.length} modèle(s)) marquée(s) comme livrée(s). L'administrateur a été notifié.`,
       })
 
-      setDeliveryQty(1)
+      setSelectedDeliveryModels(new Set())
       setDeliveryNote('')
-      setShowDeliveryForm(false)
       await loadBatchData()
     } catch (err: unknown) {
       console.error('Erreur livraison:', err)
@@ -828,117 +935,149 @@ export default function SubcontractorBatchDetailPage() {
         </Card>
       )}
 
-      {/* SECTION LIVRAISON */}
+      {/* SECTION LIVRAISON PAR CASES À COCHER (PIÈCES DÉJÀ RÉPARÉES) */}
       {canDeliver && (
         <Card className="shadow-sm border border-orange-200 dark:border-orange-900/50">
           <CardHeader className="p-4 sm:p-5 pb-3">
             <div className="flex items-center justify-between gap-2">
               <CardTitle className="text-base font-bold flex items-center gap-2 text-orange-800 dark:text-orange-200">
                 <Truck className="h-5 w-5" />
-                <span>Livraison des pièces</span>
+                <span>Livraison des pièces réparées</span>
               </CardTitle>
               {deliveries.length > 0 && (
                 <Badge className="bg-orange-100 text-orange-800 dark:bg-orange-900/40 dark:text-orange-200 text-xs font-semibold">
-                  {deliveries.reduce((s, d) => s + d.quantity, 0)} pcs livrées
+                  {deliveries.reduce((s, d) => s + d.quantity, 0)} / {treatedQuantity} pcs livrées
                 </Badge>
               )}
             </div>
+            <p className="text-xs text-muted-foreground mt-1">
+              Cochez les pièces déjà réparées que vous souhaitez livrer (ou cochez tout) puis validez en une seule fois.
+            </p>
           </CardHeader>
 
           <CardContent className="p-4 sm:p-5 pt-0 space-y-4">
-            {/* Historique des livraisons */}
-            {deliveries.length > 0 && (
-              <div className="divide-y divide-border rounded-lg border bg-card">
-                {deliveries.map((d) => (
-                  <div key={d.id} className="p-3 space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <Truck className="h-3.5 w-3.5 text-orange-500" />
-                        <span className="font-bold text-sm">{d.quantity} pièce{d.quantity > 1 ? 's' : ''}</span>
-                        {d.model && (
-                          <Badge variant="outline" className="text-xs">{d.model.name}</Badge>
-                        )}
-                      </div>
-                      <span className="text-xs text-muted-foreground">
-                        {format(new Date(d.delivered_at), 'dd/MM/yyyy à HH:mm', { locale: fr })}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                      <User className="h-3 w-3" />
-                      <span>Par : {(d.delivered_by_profile as { full_name?: string } | null)?.full_name || 'Vous'}</span>
-                    </div>
-                    {d.note && (
-                      <p className="text-xs italic text-muted-foreground bg-muted/30 px-2 py-1 rounded">
-                        &ldquo;{d.note}&rdquo;
-                      </p>
-                    )}
-                  </div>
-                ))}
+            {/* Liste à cocher des pièces déjà réparées et non encore livrées */}
+            {deliverableItems.length === 0 ? (
+              <div className="rounded-lg bg-muted/40 border p-3.5 text-center text-xs text-muted-foreground">
+                {treatedQuantity === 0
+                  ? 'Aucune pièce réparée pour le moment. Répartissez d’abord vos pièces ci-dessus.'
+                  : '✓ Toutes les pièces réparées ont déjà été déclarées comme livrées.'}
               </div>
-            )}
-
-            {/* Bouton ou formulaire de livraison */}
-            {!showDeliveryForm ? (
-              <Button
-                onClick={() => setShowDeliveryForm(true)}
-                variant="outline"
-                className="w-full h-12 border-orange-300 text-orange-700 hover:bg-orange-50 hover:text-orange-800 dark:border-orange-700 dark:text-orange-300 dark:hover:bg-orange-950/40 font-semibold"
-              >
-                <Truck className="mr-2 h-4 w-4" />
-                Déclarer une livraison
-              </Button>
             ) : (
-              <div className="space-y-3 p-3 rounded-lg border border-orange-200 dark:border-orange-900/40 bg-orange-50/60 dark:bg-orange-950/20">
-                <p className="text-xs font-semibold text-orange-900 dark:text-orange-200 uppercase tracking-wider">
-                  Nouvelle livraison
-                </p>
-
-                {/* Modèle (si multi-modèles) */}
-                {batchModels.length > 0 && (
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-foreground">Modèle :</label>
-                    <Select value={deliveryModelId} onValueChange={setDeliveryModelId}>
-                      <SelectTrigger className="w-full bg-card">
-                        <SelectValue placeholder="Sélectionnez le modèle" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {batchModels.map((bm) => (
-                          <SelectItem key={bm.model_id} value={bm.model_id}>
-                            {bm.model?.name}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                )}
-
-                {/* Quantité */}
-                <div className="space-y-1">
-                  <label className="text-xs font-medium text-foreground">
-                    Nombre de pièces livrées :
-                  </label>
-                  <div className="flex items-center gap-3">
-                    <Input
-                      type="number"
-                      min={1}
-                      value={deliveryQty}
-                      onChange={(e) => setDeliveryQty(Math.max(1, parseInt(e.target.value) || 1))}
-                      className="w-24 text-center font-bold text-lg"
-                      disabled={submittingDelivery}
-                    />
-                    <span className="text-sm text-muted-foreground">pièce(s)</span>
-                  </div>
+              <div className="space-y-3 p-3 rounded-lg border border-orange-200 dark:border-orange-900/40 bg-orange-50/50 dark:bg-orange-950/20">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-orange-900 dark:text-orange-200 uppercase tracking-wider">
+                    Pièces réparées prêtes à livrer ({deliverableItems.reduce((s, i) => s + i.readyQty, 0)} pcs)
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={toggleSelectAllDeliverable}
+                    className="h-8 text-xs font-semibold border-orange-300 text-orange-800 hover:bg-orange-100 dark:border-orange-800 dark:text-orange-200"
+                  >
+                    {selectedDeliveryModels.size === deliverableItems.length ? (
+                      <>
+                        <CheckSquare className="h-3.5 w-3.5 mr-1.5 text-orange-600" />
+                        Tout décocher
+                      </>
+                    ) : (
+                      <>
+                        <CheckSquare className="h-3.5 w-3.5 mr-1.5 text-orange-600" />
+                        Tout cocher ({deliverableItems.reduce((s, i) => s + i.readyQty, 0)} pcs)
+                      </>
+                    )}
+                  </Button>
                 </div>
 
-                {/* Note */}
+                <div className="divide-y divide-border rounded-lg border bg-card">
+                  {deliverableItems.map((item) => {
+                    const isChecked = selectedDeliveryModels.has(item.key)
+                    const qtyToDeliver = deliveryQuantities[item.key] ?? item.readyQty
+
+                    return (
+                      <div
+                        key={item.key}
+                        onClick={() => toggleDeliveryItem(item.key)}
+                        className={cn(
+                          'p-3 flex items-center justify-between gap-3 cursor-pointer transition-colors',
+                          isChecked
+                            ? 'bg-orange-50/80 dark:bg-orange-950/30'
+                            : 'hover:bg-muted/40'
+                        )}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              toggleDeliveryItem(item.key)
+                            }}
+                            className="shrink-0 text-orange-600"
+                          >
+                            {isChecked ? (
+                              <CheckSquare className="h-5 w-5 text-orange-600" />
+                            ) : (
+                              <Square className="h-5 w-5 text-muted-foreground" />
+                            )}
+                          </button>
+                          <div className="min-w-0">
+                            <p className="font-bold text-sm text-foreground truncate">
+                              {item.modelName}
+                            </p>
+                            <p className="text-[11px] text-muted-foreground">
+                              Réparées : <strong>{item.repairedQty}</strong> • Déjà livrées :{' '}
+                              <strong>{item.deliveredQty}</strong> • Prêtes :{' '}
+                              <strong className="text-orange-600 dark:text-orange-400">
+                                {item.readyQty} pcs
+                              </strong>
+                            </p>
+                          </div>
+                        </div>
+
+                        <div
+                          className="flex items-center gap-1.5 shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <Input
+                            type="number"
+                            min={1}
+                            max={item.readyQty}
+                            value={qtyToDeliver}
+                            onChange={(e) => {
+                              const val = Math.min(
+                                item.readyQty,
+                                Math.max(1, parseInt(e.target.value, 10) || 1)
+                              )
+                              setDeliveryQuantities((prev) => ({
+                                ...prev,
+                                [item.key]: val,
+                              }))
+                              if (!selectedDeliveryModels.has(item.key)) {
+                                setSelectedDeliveryModels((prev) => new Set(prev).add(item.key))
+                              }
+                            }}
+                            disabled={submittingDelivery}
+                            className="w-20 h-9 text-center font-bold text-sm"
+                          />
+                          <span className="text-xs text-muted-foreground whitespace-nowrap">
+                            / {item.readyQty}
+                          </span>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+
+                {/* Note optionnelle */}
                 <div className="space-y-1">
                   <label className="text-xs font-medium text-foreground">
-                    Note (optionnel) :
+                    Note de livraison (optionnel) :
                   </label>
                   <Textarea
                     value={deliveryNote}
                     onChange={(e) => setDeliveryNote(e.target.value)}
-                    placeholder="Ex : Livré au dépôt principal, reçu par M. Dupont..."
+                    placeholder="Ex : Livré au dépôt principal..."
                     rows={2}
                     disabled={submittingDelivery}
                     className="text-sm resize-none bg-card"
@@ -946,32 +1085,72 @@ export default function SubcontractorBatchDetailPage() {
                 </div>
 
                 {/* Info: livré par */}
-                <div className="flex items-center gap-2 text-xs text-muted-foreground bg-card rounded px-2 py-1.5 border">
-                  <CalendarCheck className="h-3.5 w-3.5 text-orange-500" />
-                  <span>Livré par : <strong>{batch.subcontractor?.full_name || 'Vous'}</strong> — {format(new Date(), 'dd/MM/yyyy à HH:mm', { locale: fr })}</span>
+                <div className="flex items-center gap-2 text-xs text-muted-foreground bg-card rounded px-2.5 py-1.5 border">
+                  <CalendarCheck className="h-3.5 w-3.5 text-orange-500 shrink-0" />
+                  <span>
+                    Livré par : <strong>{batch.subcontractor?.full_name || 'Vous'}</strong> —{' '}
+                    {format(new Date(), 'dd/MM/yyyy à HH:mm', { locale: fr })}
+                  </span>
                 </div>
 
-                <div className="flex gap-2">
-                  <Button
-                    onClick={handleSubmitDelivery}
-                    disabled={submittingDelivery || deliveryQty <= 0}
-                    className="flex-1 h-12 font-bold bg-orange-600 hover:bg-orange-700 text-white"
-                  >
-                    {submittingDelivery ? 'Envoi...' : (
-                      <>
-                        <Truck className="mr-2 h-4 w-4" />
-                        Confirmer la livraison
-                      </>
-                    )}
-                  </Button>
-                  <Button
-                    variant="outline"
-                    onClick={() => setShowDeliveryForm(false)}
-                    disabled={submittingDelivery}
-                    className="h-12 px-4"
-                  >
-                    Annuler
-                  </Button>
+                <Button
+                  onClick={handleSubmitDelivery}
+                  disabled={submittingDelivery || totalSelectedDeliveryPieces <= 0}
+                  className="w-full h-12 font-bold bg-orange-600 hover:bg-orange-700 text-white shadow active:scale-[0.98]"
+                >
+                  {submittingDelivery ? (
+                    'Enregistrement de la livraison...'
+                  ) : (
+                    <>
+                      <Truck className="mr-2 h-4 w-4" />
+                      Confirmer la livraison ({totalSelectedDeliveryPieces} pièce
+                      {totalSelectedDeliveryPieces > 1 ? 's' : ''})
+                    </>
+                  )}
+                </Button>
+              </div>
+            )}
+
+            {/* Historique des livraisons déjà effectuées */}
+            {deliveries.length > 0 && (
+              <div className="space-y-1.5 pt-1">
+                <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                  Historique des livraisons ({deliveries.length})
+                </p>
+                <div className="divide-y divide-border rounded-lg border bg-card">
+                  {deliveries.map((d) => (
+                    <div key={d.id} className="p-3 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <Truck className="h-3.5 w-3.5 text-orange-500" />
+                          <span className="font-bold text-sm">
+                            {d.quantity} pièce{d.quantity > 1 ? 's' : ''}
+                          </span>
+                          {d.model && (
+                            <Badge variant="outline" className="text-xs">
+                              {d.model.name}
+                            </Badge>
+                          )}
+                        </div>
+                        <span className="text-xs text-muted-foreground">
+                          {format(new Date(d.delivered_at), 'dd/MM/yyyy à HH:mm', { locale: fr })}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                        <User className="h-3 w-3" />
+                        <span>
+                          Par :{' '}
+                          {(d.delivered_by_profile as { full_name?: string } | null)?.full_name ||
+                            'Vous'}
+                        </span>
+                      </div>
+                      {d.note && (
+                        <p className="text-xs italic text-muted-foreground bg-muted/30 px-2 py-1 rounded">
+                          &ldquo;{d.note}&rdquo;
+                        </p>
+                      )}
+                    </div>
+                  ))}
                 </div>
               </div>
             )}
