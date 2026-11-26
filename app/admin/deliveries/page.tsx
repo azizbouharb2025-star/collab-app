@@ -15,6 +15,8 @@ import {
   RefreshCw,
   Database,
   Send,
+  Edit2,
+  Trash2,
 } from 'lucide-react'
 import { createClient } from '@/lib/supabase/client'
 import { AppModel, Batch, BatchDelivery, Profile } from '@/lib/types'
@@ -23,6 +25,7 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/com
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
   Dialog,
@@ -79,6 +82,60 @@ export default function AdminDeliveriesPage() {
   const [deluxeSocietes, setDeluxeSocietes] = React.useState<Array<{ code: string; nom: string }>>([])
   const [selectedSocieteCode, setSelectedSocieteCode] = React.useState<string>('none')
   const [depotId, setDepotId] = React.useState<number>(1)
+
+  // État pour modifier / supprimer la quantité livrée
+  const [editingDelivery, setEditingDelivery] = React.useState<DeliveryWithFullRelations | null>(null)
+  const [editQty, setEditQty] = React.useState<number>(1)
+  const [editNote, setEditNote] = React.useState<string>('')
+  const [savingEdit, setSavingEdit] = React.useState<boolean>(false)
+
+  const handleOpenEditDelivery = (d: DeliveryWithFullRelations) => {
+    setEditingDelivery(d)
+    setEditQty(d.quantity)
+    setEditNote(d.note || '')
+  }
+
+  const handleSaveDeliveryEdit = async (deleteRow = false) => {
+    if (!editingDelivery) return
+    setSavingEdit(true)
+    try {
+      if (deleteRow || editQty <= 0) {
+        const { error: delErr } = await supabase
+          .from('batch_deliveries')
+          .delete()
+          .eq('id', editingDelivery.id)
+        if (delErr) throw delErr
+        toast({
+          title: 'Livraison supprimée',
+          description: 'La ligne de livraison a été retirée.',
+        })
+      } else {
+        const { error: updErr } = await supabase
+          .from('batch_deliveries')
+          .update({
+            quantity: editQty,
+            note: editNote.trim() || null,
+          })
+          .eq('id', editingDelivery.id)
+        if (updErr) throw updErr
+        toast({
+          title: 'Quantité livrée mise à jour',
+          description: `Nouvelle quantité livrée : ${editQty} pièce(s).`,
+        })
+      }
+      setEditingDelivery(null)
+      await loadData()
+    } catch (err: unknown) {
+      toast({
+        variant: 'destructive',
+        title: 'Erreur',
+        description:
+          err instanceof Error ? err.message : 'Impossible de modifier la quantité livrée.',
+      })
+    } finally {
+      setSavingEdit(false)
+    }
+  }
 
   const loadData = React.useCallback(async () => {
     setLoading(true)
@@ -822,7 +879,15 @@ export default function AdminDeliveriesPage() {
                         </TableCell>
 
                         <TableCell className="text-right font-bold text-orange-600 dark:text-orange-400">
-                          {d.quantity} pcs
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditDelivery(d)}
+                            className="inline-flex items-center gap-1.5 hover:underline cursor-pointer"
+                            title="Modifier la quantité livrée"
+                          >
+                            <span>{d.quantity} pcs</span>
+                            <Edit2 className="h-3.5 w-3.5 text-muted-foreground hover:text-foreground" />
+                          </button>
                         </TableCell>
 
                         <TableCell className="text-xs text-muted-foreground italic max-w-[200px] truncate">
@@ -830,15 +895,26 @@ export default function AdminDeliveriesPage() {
                         </TableCell>
 
                         <TableCell className="text-right">
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            className="h-8 text-xs"
-                            onClick={() => handlePrintReceipt([d])}
-                          >
-                            <Printer className="h-3.5 w-3.5 mr-1" />
-                            Bon seul
-                          </Button>
+                          <div className="flex items-center justify-end gap-1.5">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-8 text-xs"
+                              onClick={() => handleOpenEditDelivery(d)}
+                            >
+                              <Edit2 className="h-3.5 w-3.5 mr-1" />
+                              Modifier qté
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-8 text-xs"
+                              onClick={() => handlePrintReceipt([d])}
+                            >
+                              <Printer className="h-3.5 w-3.5 mr-1" />
+                              Bon seul
+                            </Button>
+                          </div>
                         </TableCell>
                       </TableRow>
                     )
@@ -934,6 +1010,124 @@ export default function AdminDeliveriesPage() {
                 </>
               )}
             </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Fenêtre de modification de la quantité livrée */}
+      <Dialog
+        open={Boolean(editingDelivery)}
+        onOpenChange={(open) => {
+          if (!open) setEditingDelivery(null)
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Edit2 className="h-4 w-4 text-orange-600" />
+              <span>Modifier la quantité livrée</span>
+            </DialogTitle>
+            <DialogDescription>
+              Modifiez la quantité réellement reçue par l&apos;administrateur (ce changement sera pris en compte sur le Bon de Réception et le BEI Deluxe).
+            </DialogDescription>
+          </DialogHeader>
+
+          {editingDelivery && (
+            <div className="space-y-4 py-2">
+              <div className="rounded-lg bg-muted/50 p-3 border text-xs space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Lot :</span>
+                  <strong>
+                    {editingDelivery.batch
+                      ? getBatchDisplayName(editingDelivery.batch)
+                      : `#${editingDelivery.batch_id.slice(0, 8).toUpperCase()}`}
+                  </strong>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Modèle :</span>
+                  <strong>
+                    {editingDelivery.model?.name ||
+                      editingDelivery.batch?.model?.name ||
+                      'Standard'}
+                  </strong>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Quantité déclarée :</span>
+                  <strong>{editingDelivery.quantity} pièce(s)</strong>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="admin_edit_qty" className="text-xs font-semibold">
+                  Nouvelle quantité livrée :
+                </Label>
+                <Input
+                  id="admin_edit_qty"
+                  type="number"
+                  min={1}
+                  value={editQty}
+                  onChange={(e) => setEditQty(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                  className="font-bold text-base w-32"
+                  disabled={savingEdit}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="admin_edit_note" className="text-xs font-semibold">
+                  Note / Observation :
+                </Label>
+                <Textarea
+                  id="admin_edit_note"
+                  rows={2}
+                  value={editNote}
+                  onChange={(e) => setEditNote(e.target.value)}
+                  placeholder="Observation à la réception..."
+                  disabled={savingEdit}
+                  className="text-xs resize-none"
+                />
+              </div>
+            </div>
+          )}
+
+          <DialogFooter className="flex flex-col sm:flex-row sm:justify-between gap-2">
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              onClick={() => handleSaveDeliveryEdit(true)}
+              disabled={savingEdit}
+              className="sm:mr-auto"
+            >
+              <Trash2 className="h-3.5 w-3.5 mr-1.5" />
+              Supprimer la livraison
+            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setEditingDelivery(null)}
+                disabled={savingEdit}
+              >
+                Annuler
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => handleSaveDeliveryEdit(false)}
+                disabled={savingEdit || editQty <= 0}
+                className="bg-orange-600 hover:bg-orange-700 text-white font-semibold"
+              >
+                {savingEdit ? (
+                  <>
+                    <RefreshCw className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+                    Enregistrement...
+                  </>
+                ) : (
+                  'Enregistrer'
+                )}
+              </Button>
+            </div>
           </DialogFooter>
         </DialogContent>
       </Dialog>

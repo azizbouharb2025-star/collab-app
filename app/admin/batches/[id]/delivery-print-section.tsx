@@ -1,12 +1,25 @@
 'use client'
 
 import * as React from 'react'
+import { useRouter } from 'next/navigation'
 import { format } from 'date-fns'
 import { fr } from 'date-fns/locale'
-import { Printer, Truck, User, Calendar } from 'lucide-react'
+import { Printer, Truck, User, Calendar, Edit2, Trash2, RefreshCw } from 'lucide-react'
+import { createClient } from '@/lib/supabase/client'
 import { BatchDelivery } from '@/lib/types'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import {
   Table,
   TableBody,
@@ -22,6 +35,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { useToast } from '@/hooks/use-toast'
 
 interface DeliveryPrintSectionProps {
   deliveries: BatchDelivery[]
@@ -56,6 +70,69 @@ export function DeliveryPrintSection({
   }, [deliveries])
 
   const [selectedDate, setSelectedDate] = React.useState<string>('all')
+
+  const router = useRouter()
+  const { toast } = useToast()
+  const supabase = React.useMemo(() => createClient(), [])
+
+  // État pour modifier / supprimer la quantité livrée par l'admin
+  const [editingDelivery, setEditingDelivery] = React.useState<BatchDelivery | null>(null)
+  const [newQty, setNewQty] = React.useState<number>(1)
+  const [newNote, setNewNote] = React.useState<string>('')
+  const [savingEdit, setSavingEdit] = React.useState<boolean>(false)
+
+  const handleOpenEdit = (d: BatchDelivery) => {
+    setEditingDelivery(d)
+    setNewQty(d.quantity)
+    setNewNote(d.note || '')
+  }
+
+  const handleSaveDeliveryQty = async (deleteRow = false) => {
+    if (!editingDelivery) return
+    setSavingEdit(true)
+    try {
+      if (deleteRow || newQty <= 0) {
+        const { error: delErr } = await supabase
+          .from('batch_deliveries')
+          .delete()
+          .eq('id', editingDelivery.id)
+        if (delErr) throw delErr
+
+        toast({
+          title: 'Livraison supprimée',
+          description: 'Les pièces redeviennent non livrées pour le sous-traitant.',
+        })
+      } else {
+        const { error: updErr } = await supabase
+          .from('batch_deliveries')
+          .update({
+            quantity: newQty,
+            note: newNote.trim() || null,
+          })
+          .eq('id', editingDelivery.id)
+        if (updErr) throw updErr
+
+        toast({
+          title: 'Quantité livrée modifiée',
+          description: `Nouvelle quantité livrée enregistrée : ${newQty} pièce(s).`,
+        })
+      }
+
+      setEditingDelivery(null)
+      router.refresh()
+    } catch (err: unknown) {
+      toast({
+        variant: 'destructive',
+        title: 'Erreur',
+        description:
+          err instanceof Error
+            ? err.message
+            : 'Impossible de modifier la quantité livrée.',
+      })
+    } finally {
+      setSavingEdit(false)
+    }
+  }
 
   const filteredDeliveries = React.useMemo(() => {
     if (selectedDate === 'all') return deliveries
@@ -400,21 +477,40 @@ export function DeliveryPrintSection({
                     )}
                   </TableCell>
                   <TableCell className="text-right font-bold text-orange-600 dark:text-orange-400">
-                    {d.quantity} pcs
+                    <button
+                      type="button"
+                      onClick={() => handleOpenEdit(d)}
+                      className="inline-flex items-center gap-1.5 hover:underline cursor-pointer"
+                      title="Cliquer pour modifier la quantité livrée"
+                    >
+                      <span>{d.quantity} pcs</span>
+                      <Edit2 className="h-3.5 w-3.5 text-muted-foreground hover:text-foreground" />
+                    </button>
                   </TableCell>
                   <TableCell className="text-xs text-muted-foreground italic">
                     {d.note || '—'}
                   </TableCell>
                   <TableCell className="text-right">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="h-8 text-xs"
-                      onClick={() => handlePrint([d], formattedDate)}
-                    >
-                      <Printer className="h-3.5 w-3.5 mr-1.5" />
-                      Imprimer
-                    </Button>
+                    <div className="flex items-center justify-end gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-8 text-xs"
+                        onClick={() => handleOpenEdit(d)}
+                      >
+                        <Edit2 className="h-3.5 w-3.5 mr-1" />
+                        Modifier qté
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-8 text-xs"
+                        onClick={() => handlePrint([d], formattedDate)}
+                      >
+                        <Printer className="h-3.5 w-3.5 mr-1.5" />
+                        Imprimer
+                      </Button>
+                    </div>
                   </TableCell>
                 </TableRow>
               )
@@ -422,6 +518,120 @@ export function DeliveryPrintSection({
           </TableBody>
         </Table>
       </div>
+
+      {/* Modal modification quantité livrée */}
+      <Dialog
+        open={Boolean(editingDelivery)}
+        onOpenChange={(open) => {
+          if (!open) setEditingDelivery(null)
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Edit2 className="h-4 w-4 text-orange-600" />
+              <span>Modifier la quantité livrée</span>
+            </DialogTitle>
+            <DialogDescription>
+              Ajustez la quantité réellement reçue lors de la livraison (ou supprimez la ligne si elle est erronée).
+            </DialogDescription>
+          </DialogHeader>
+
+          {editingDelivery && (
+            <div className="space-y-4 py-2">
+              <div className="rounded-lg bg-muted/50 p-3 border text-xs space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Modèle :</span>
+                  <strong>{editingDelivery.model?.name || defaultModelName}</strong>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Date de livraison :</span>
+                  <strong>
+                    {format(new Date(editingDelivery.delivered_at), 'dd/MM/yyyy à HH:mm', {
+                      locale: fr,
+                    })}
+                  </strong>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Quantité initiale déclarée :</span>
+                  <strong>{editingDelivery.quantity} pièce(s)</strong>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="edit_deliv_qty" className="text-xs font-semibold">
+                  Nouvelle quantité livrée :
+                </Label>
+                <Input
+                  id="edit_deliv_qty"
+                  type="number"
+                  min={1}
+                  value={newQty}
+                  onChange={(e) => setNewQty(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                  className="font-bold text-base w-32"
+                  disabled={savingEdit}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="edit_deliv_note" className="text-xs font-semibold">
+                  Note / Observation :
+                </Label>
+                <Textarea
+                  id="edit_deliv_note"
+                  rows={2}
+                  value={newNote}
+                  onChange={(e) => setNewNote(e.target.value)}
+                  placeholder="Note de réception..."
+                  disabled={savingEdit}
+                  className="text-xs resize-none"
+                />
+              </div>
+            </div>
+          )}
+
+          <DialogFooter className="flex flex-col sm:flex-row sm:justify-between gap-2">
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              onClick={() => handleSaveDeliveryQty(true)}
+              disabled={savingEdit}
+              className="sm:mr-auto"
+            >
+              <Trash2 className="h-3.5 w-3.5 mr-1.5" />
+              Supprimer la livraison
+            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setEditingDelivery(null)}
+                disabled={savingEdit}
+              >
+                Annuler
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => handleSaveDeliveryQty(false)}
+                disabled={savingEdit || newQty <= 0}
+                className="bg-orange-600 hover:bg-orange-700 text-white font-semibold"
+              >
+                {savingEdit ? (
+                  <>
+                    <RefreshCw className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+                    Enregistrement...
+                  </>
+                ) : (
+                  'Enregistrer'
+                )}
+              </Button>
+            </div>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }
